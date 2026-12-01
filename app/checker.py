@@ -7,15 +7,26 @@
 - 某组卡住不影响其余组：每轮把所有“可完成”的会合全部完成，直到没有进展。
 - 卡住分类：参数不符（全员到齐但参数不一致）、成员漏调（某成员清单里根本没有
   这次调用）、跨组互等（等待图上存在环，给出完整等待环）。
+
+批量预检（run_batch_precheck）：
+- 把“共享 rank 的组”视为同一个连通分量；一次 numel 改动只可能影响被改调用所在
+  分量（被改组 + 通过共享 rank 直接或间接相连的组）。
+- 受影响分量用改后的清单单独模拟，其余分量直接复用原清单报告，再合并成一份与
+  逐份提交 /precheck 完全一致的报告（轮次、卡点、调用位置均相同）。
 """
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Optional
 
-from .models import Call, PrecheckRequest
+from .models import Call, NumelModification, PrecheckRequest
 
 
-def run_precheck(req: PrecheckRequest) -> dict:
+# ================================================================ 数据准备
+
+
+def _build_universe(req: PrecheckRequest) -> dict:
+    """把请求整理成模拟所需的全部索引结构。"""
     groups: dict[str, list[int]] = {g.group_id: list(g.ranks) for g in req.groups}
     traces: dict[int, list[Call]] = {rt.rank: list(rt.calls) for rt in req.ranks}
     all_ranks = sorted(set(traces) | {r for members in groups.values() for r in members})
@@ -33,8 +44,37 @@ def run_precheck(req: PrecheckRequest) -> dict:
             counter[c.group_id] += 1
         for g, n in counter.items():
             total_to_group[(r, g)] = n
+    return {
+        "groups": groups,
+        "traces": traces,
+        "all_ranks": all_ranks,
+        "ordinal": ordinal,
+        "total_to_group": total_to_group,
+    }
 
-    pc = {r: 0 for r in all_ranks}  # 每个 rank 当前待完成的调用下标
+
+# ================================================================ 单份模拟
+
+
+def run_precheck(req: PrecheckRequest) -> dict:
+    return _simulate(_build_universe(req))
+
+
+def _simulate(universe: dict, scope_ranks: Optional[set[int]] = None) -> dict:
+    """模拟执行并出报告。
+
+    scope_ranks 给定时只模拟这些 rank（恰好构成一个连通分量）：他们的调用只会
+    落在分量内的组上，组的全体成员也都在 scope 内，因此分量内演化与全局运行
+    完全一致，完成轮次/卡点位置不变。
+    """
+    groups: dict[str, list[int]] = universe["groups"]
+    traces: dict[int, list[Call]] = universe["traces"]
+    all_ranks: list[int] = universe["all_ranks"]
+    ordinal: dict[int, list[int]] = universe["ordinal"]
+    total_to_group: dict[tuple[int, str], int] = universe["total_to_group"]
+    scope = set(all_ranks) if scope_ranks is None else set(scope_ranks)
+
+    pc = {r: 0 for r in scope}  # 每个 rank 当前待完成的调用下标
 
     def head(r: int) -> tuple[str, int] | None:
         if pc[r] >= len(traces[r]):
@@ -50,7 +90,7 @@ def run_precheck(req: PrecheckRequest) -> dict:
     round_no = 0
     while True:
         heads: dict[tuple[str, int], dict[int, Call]] = defaultdict(dict)
-        for r in all_ranks:
+        for r in sorted(scope):
             h = head(r)
             if h is not None:
                 heads[h][r] = traces[r][pc[r]]
@@ -83,7 +123,7 @@ def run_precheck(req: PrecheckRequest) -> dict:
 
     # ---------- 2. 卡住分析：参数不符 / 成员漏调，并构建等待图 ----------
     stuck_heads: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for r in all_ranks:
+    for r in sorted(scope):
         h = head(r)
         if h is not None:
             stuck_heads[h].append(r)
@@ -174,8 +214,8 @@ def run_precheck(req: PrecheckRequest) -> dict:
         for r in sorted(stuck_info)
     ]
 
-    total_calls = sum(len(c) for c in traces.values())
-    done_calls = sum(pc[r] for r in all_ranks)
+    total_calls = sum(len(traces[r]) for r in scope)
+    done_calls = sum(pc.values())
     return {
         "ok": not stuck_ranks,
         "summary": {
@@ -196,6 +236,156 @@ def run_precheck(req: PrecheckRequest) -> dict:
         },
         "stuck_ranks": stuck_ranks,
     }
+
+
+# ================================================================ 连通分量
+
+
+def _connected_components(universe: dict) -> tuple[dict[str, int], list[list[str]], list[list[int]]]:
+    """组为节点、共享 rank 即连边，求连通分量。
+
+    返回 (组 -> 分量 id, 每个分量的组列表, 每个分量的 rank 列表)。
+    """
+    groups: dict[str, list[int]] = universe["groups"]
+    groups_of_rank: dict[int, list[str]] = defaultdict(list)
+    for g, members in groups.items():
+        for r in members:
+            groups_of_rank[r].append(g)
+
+    adj: dict[str, set[str]] = defaultdict(set)
+    for gs in groups_of_rank.values():
+        for g in gs:
+            adj[g].update(gs)
+
+    comp_of_group: dict[str, int] = {}
+    comp_groups: list[list[str]] = []
+    comp_ranks: list[list[int]] = []
+    for start in groups:  # dict 按请求内组顺序遍历，分量编号稳定
+        if start in comp_of_group:
+            continue
+        cid = len(comp_groups)
+        seen_groups: set[str] = set()
+        stack = [start]
+        while stack:
+            g = stack.pop()
+            if g in seen_groups:
+                continue
+            seen_groups.add(g)
+            comp_of_group[g] = cid
+            stack.extend(adj[g] - seen_groups)
+        ranks = set()
+        for g in seen_groups:
+            ranks.update(groups[g])
+        comp_groups.append(sorted(seen_groups))
+        comp_ranks.append(sorted(ranks))
+    return comp_of_group, comp_groups, comp_ranks
+
+
+# ================================================================ 批量预检
+
+
+def run_batch_precheck(req: PrecheckRequest) -> dict:
+    """原清单 + 多种 numel 改法的批量预检。
+
+    每个改法独立从原清单起算：只重算受影响连通分量，其余分量复用原清单结果，
+    合并出的报告与把改后清单逐份提交 /precheck 完全一致。
+    """
+    universe = _build_universe(req)
+    baseline = _simulate(universe)
+    comp_of_group, comp_groups, comp_ranks = _connected_components(universe)
+
+    variants: list[dict] = []
+    for mod in req.modifications:  # type: ignore[attr-defined]
+        target_group = universe["traces"][mod.rank][mod.call_index].group_id
+        cid = comp_of_group[target_group]
+        rerun_groups = comp_groups[cid]
+        scope = set(comp_ranks[cid])
+
+        modified = req.model_copy(deep=True)
+        for rt in modified.ranks:
+            if rt.rank == mod.rank:
+                rt.calls[mod.call_index].numel = mod.numel
+                break
+        mod_universe = _build_universe(modified)
+        scoped = _simulate(mod_universe, scope_ranks=scope)
+        report = _merge_reports(baseline, scoped, rerun_groups, universe)
+
+        variants.append({
+            "modification": {
+                "rank": mod.rank,
+                "call_index": mod.call_index,
+                "numel": mod.numel,
+                "group_id": target_group,
+                "group_call_index": universe["ordinal"][mod.rank][mod.call_index],
+            },
+            "rerun_groups": rerun_groups,
+            "report": report,
+        })
+
+    return {
+        "baseline": {
+            "rerun_groups": sorted(universe["groups"]),
+            "report": baseline,
+        },
+        "variants": variants,
+    }
+
+
+def _merge_reports(
+    baseline: dict, scoped: dict, rerun_groups: list[str], universe: dict
+) -> dict:
+    """把分量重算结果与原清单其余分量的结果合并成一份完整报告。"""
+    rerun = set(rerun_groups)
+    scope_ranks = set()
+    for g in rerun:
+        scope_ranks.update(universe["groups"][g])
+
+    # 会合：丢掉原报告里分量内的旧条目，换上重算条目；轮次在分量内局部模拟
+    # 与全局模拟一致，按 (轮次, 组, 组内次序) 排序后与逐份提交顺序相同。
+    completed = [c for c in baseline["completed_calls"] if c["group_id"] not in rerun]
+    completed.extend(scoped["completed_calls"])
+    completed.sort(key=lambda c: (c["round"], c["group_id"], c["group_call_index"]))
+
+    issues: dict[str, list] = {}
+    for key in ("param_mismatch", "missing_member_calls"):
+        items = [x for x in baseline["issues"][key] if x["group_id"] not in rerun]
+        items.extend(scoped["issues"][key])
+        items.sort(key=lambda x: (x["group_id"], x["group_call_index"]))
+        issues[key] = items
+    # 等待环必落在单个连通分量内（等待边只连同组成员），按环上 rank 判定归属
+    cycles = [
+        x for x in baseline["issues"]["deadlock_cycles"]
+        if not set(x["ranks_in_cycle"]) & scope_ranks
+    ]
+    cycles.extend(scoped["issues"]["deadlock_cycles"])
+    cycles.sort(key=lambda x: x["ranks_in_cycle"])
+    issues["deadlock_cycles"] = cycles
+
+    stuck_ranks = [s for s in baseline["stuck_ranks"] if s["rank"] not in scope_ranks]
+    stuck_ranks.extend(scoped["stuck_ranks"])
+    stuck_ranks.sort(key=lambda s: s["rank"])
+
+    total_calls = sum(len(c) for c in universe["traces"].values())
+    done_calls = sum(len(c["ranks"]) for c in completed)
+    return {
+        "ok": not stuck_ranks,
+        "summary": {
+            "groups": len(universe["groups"]),
+            "ranks": len(universe["all_ranks"]),
+            "submitted_calls": total_calls,
+            "completed_calls": done_calls,
+            "stuck_calls": total_calls - done_calls,
+            "param_mismatch": len(issues["param_mismatch"]),
+            "missing_member_calls": len(issues["missing_member_calls"]),
+            "deadlock_cycles": len(issues["deadlock_cycles"]),
+        },
+        "completed_calls": completed,
+        "issues": issues,
+        "stuck_ranks": stuck_ranks,
+    }
+
+
+# ================================================================ 等待环检测
 
 
 def _find_cycles(adj: dict[int, set[int]]) -> list[tuple[list[int], list[int]]]:

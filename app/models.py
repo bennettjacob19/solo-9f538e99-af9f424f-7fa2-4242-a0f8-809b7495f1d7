@@ -151,6 +151,64 @@ class PrecheckRequest(BaseModel):
     )
 
 
+class NumelModification(BaseModel):
+    """一处 numel 改动：把指定 rank 清单中从 0 开始的第 call_index 个调用的 numel 改掉。"""
+
+    rank: int = Field(description="被改调用所在的 rank")
+    call_index: int = Field(ge=0, description="该 rank 清单里的调用下标（从 0 开始）")
+    numel: int = Field(gt=0, description="改后的元素个数")
+
+
+BATCH_CHAIN_FIX = {
+    "summary": "批量：改 numel 解开跨组等待链；另含独立组只重算自己",
+    "value": {
+        # 原清单：rank2 在 G2 的 numel=16 与 rank1 的 8 不符 ->
+        # rank1 卡在 G2，rank0 在 G1 等 rank1，整条链卡住；G3 为独立单成员组，照常完成。
+        "groups": [
+            {"group_id": "G1", "ranks": [0, 1]},
+            {"group_id": "G2", "ranks": [1, 2]},
+            {"group_id": "G3", "ranks": [3]},
+        ],
+        "ranks": [
+            {"rank": 0, "calls": [
+                {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8},
+            ]},
+            {"rank": 1, "calls": [
+                {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 8},
+                {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8},
+            ]},
+            {"rank": 2, "calls": [
+                {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 16},
+            ]},
+            {"rank": 3, "calls": [
+                {"group_id": "G3", "op": "all_reduce", "dtype": "float16", "numel": 128},
+            ]},
+        ],
+        "modifications": [
+            # 改法 1：把 rank2 的 G2 numel 改成 8，参数一致 -> G2 先会合，
+            # rank1 推进后 G1 也会合，整条跨组等待链解开（重算 G1+G2，复用 G3）。
+            {"rank": 2, "call_index": 0, "numel": 8},
+            # 改法 2：独立组 G3 上的改动，只重算 G3，G1/G2 复用原清单结果。
+            {"rank": 3, "call_index": 0, "numel": 256},
+        ],
+    },
+}
+
+
+class BatchPrecheckRequest(PrecheckRequest):
+    """批量预检：原清单 + 1~8 种彼此独立的 numel 改法（各自从原清单起算）。"""
+
+    model_config = ConfigDict(
+        json_schema_extra={"examples": [BATCH_CHAIN_FIX]}
+    )
+
+    modifications: list[NumelModification] = Field(
+        min_length=1,
+        max_length=8,
+        description="1~8 种改法；每种指定 rank、从 0 开始的调用下标和新 numel，单独从原清单起算",
+    )
+
+
 # ---------------------------------------------------------------- 响应模型
 
 class CompletedCall(BaseModel):
@@ -240,3 +298,38 @@ class PrecheckResponse(BaseModel):
     completed_calls: list[CompletedCall]
     issues: Issues
     stuck_ranks: list[StuckRank]
+
+
+# ---------------------------------------------------------------- 批量响应模型
+
+
+class AppliedModification(NumelModification):
+    """实际应用的改法（回显），并补充被改调用所属组等定位信息。"""
+
+    group_id: str = Field(description="被改调用所属的进程组")
+    group_call_index: int = Field(description="被改调用是该 rank 对此组的第几次调用（从 0 计）")
+
+
+class VariantReport(BaseModel):
+    """一种改法的预检结果：改法本身、实际重算的组、完整预检报告。"""
+
+    modification: AppliedModification
+    rerun_groups: list[str] = Field(
+        description="本次实际重跑的组：被改调用所在组及通过共享 rank 直接或间接相连的组；"
+                    "其余组复用原清单结果"
+    )
+    report: PrecheckResponse
+
+
+class BaselineReport(BaseModel):
+    """原清单的预检结果（全量模拟，rerun_groups 即全部组）。"""
+
+    rerun_groups: list[str]
+    report: PrecheckResponse
+
+
+class BatchPrecheckResponse(BaseModel):
+    """批量预检响应：原清单报告 + 每种改法各自的报告（顺序与请求一致）。"""
+
+    baseline: BaselineReport
+    variants: list[VariantReport]

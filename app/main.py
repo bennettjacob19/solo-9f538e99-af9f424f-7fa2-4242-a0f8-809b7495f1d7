@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from fastapi import FastAPI, HTTPException
 
-from .checker import run_precheck
-from .models import PrecheckRequest, PrecheckResponse
+from .checker import run_batch_precheck, run_precheck
+from .models import BatchPrecheckRequest, BatchPrecheckResponse, PrecheckRequest, PrecheckResponse
 
 app = FastAPI(
     title="多卡训练集合通信预检",
@@ -14,8 +14,9 @@ app = FastAPI(
         "每个 rank 完成当前调用才能继续），找出会卡住的调用："
         "参数不符、成员漏调、跨组互等（给出完整等待环）。"
         "仅覆盖 SUM 的 all_reduce 与 broadcast。"
+        "/precheck/batch 可一次提交原清单和 1~8 种 numel 改法，只重算受影响的连通分量。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 
@@ -28,6 +29,17 @@ def healthz() -> dict:
 def precheck(req: PrecheckRequest) -> dict:
     _validate(req)
     return run_precheck(req)
+
+
+@app.post(
+    "/precheck/batch",
+    response_model=BatchPrecheckResponse,
+    summary="批量预检：原清单 + 1~8 种 numel 改法（增量重算）",
+)
+def precheck_batch(req: BatchPrecheckRequest) -> dict:
+    _validate(req)
+    _validate_modifications(req)
+    return run_batch_precheck(req)
 
 
 def _validate(req: PrecheckRequest) -> None:
@@ -56,3 +68,27 @@ def _validate(req: PrecheckRequest) -> None:
                     400,
                     f"rank {rt.rank} 第 {i} 个调用的 src={c.src} 不在组 '{c.group_id}' 内",
                 )
+
+
+def _validate_modifications(req: BatchPrecheckRequest) -> None:
+    """改法定位校验：rank 须存在、下标须落在清单内、改法不得完全重复。"""
+    trace_len = {rt.rank: len(rt.calls) for rt in req.ranks}
+    known_ranks = set(trace_len) | {r for g in req.groups for r in g.ranks}
+    seen: set[tuple[int, int, int]] = set()
+    for m in req.modifications:
+        if m.rank not in known_ranks:
+            raise HTTPException(400, f"改法引用了不存在的 rank {m.rank}")
+        length = trace_len.get(m.rank, 0)
+        if m.call_index >= length:
+            raise HTTPException(
+                400,
+                f"rank {m.rank} 的清单只有 {length} 个调用，"
+                f"call_index={m.call_index} 越界（从 0 开始）",
+            )
+        key = (m.rank, m.call_index, m.numel)
+        if key in seen:
+            raise HTTPException(
+                400,
+                f"改法重复: rank={m.rank}, call_index={m.call_index}, numel={m.numel}",
+            )
+        seen.add(key)

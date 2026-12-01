@@ -1,0 +1,26 @@
+{
+  "groups": [
+    {"group_id": "G1", "ranks": [0, 1]},
+    {"group_id": "G2", "ranks": [1, 2]},
+    {"group_id": "G3", "ranks": [3]}
+  ],
+  "ranks": [
+    {"rank": 0, "calls": [
+      {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8}
+    ]},
+    {"rank": 1, "calls": [
+      {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 8},
+      {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8}
+    ]},
+    {"rank": 2, "calls": [
+      {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 16}
+    ]},
+    {"rank": 3, "calls": [
+      {"group_id": "G3", "op": "all_reduce", "dtype": "float16", "numel": 128}
+    ]}
+  ],
+  "modifications": [
+    {"rank": 2, "call_index": 0, "numel": 8},
+    {"rank": 3, "call_index": 0, "numel": 256}
+  ]
+}

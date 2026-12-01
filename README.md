@@ -26,17 +26,48 @@ docker compose up --build
 ```
 
 `/docs` 里 `POST /precheck` 的请求体自带 4 个可选样例（正常交错 / 参数不符 /
-成员漏调 / 跨组互等），选中即可直接 Try it out。
+成员漏调 / 跨组互等），选中即可直接 Try it out；`POST /precheck/batch` 自带
+1 个批量样例（改 numel 解开跨组等待链 + 独立组只重算自己）。
+
+## 批量预检：一次提交原清单 + 1～8 种 numel 改法
+
+`POST /precheck/batch` 在原请求体上加一个 `modifications` 数组（1～8 项），
+每项指定一个 `rank`、**从 0 开始的调用下标** `call_index` 和新的 `numel`。
+各改法**彼此独立、都从原清单起算**，响应给出原清单报告和每种改法各自的报告，
+顺序与请求一致：
+
+```json
+{
+  "groups": [ ... ],
+  "ranks": [ ... ],
+  "modifications": [
+    {"rank": 2, "call_index": 0, "numel": 8}
+  ]
+}
+```
+
+- **等价性**：每个改法报告的完成轮次、卡点、调用位置、summary，与把改后清单
+  逐份提交 `/precheck` 的结果完全一致（由测试和 400 组随机用例锁死）。
+- **增量重算**：把“共享 rank 的组”连成连通分量，一次改法只重算被改调用所在
+  分量（被改组 + 通过共享 rank 直接或间接相连的组）；其余分量复用原清单结果。
+  每份报告的 `rerun_groups` 标出**这次实际重跑的组**（baseline 为全部组）。
+- 各分量在逐轮模拟中天然互不依赖，分量内局部模拟的轮次/位置与全局模拟相同，
+  因此合并报告与整份重算逐字段相等。
+- 响应结构：`baseline: {rerun_groups, report}` 与
+  `variants: [{modification（回显并附 group_id/group_call_index）, rerun_groups, report}]`。
+- 改法引用不存在的 rank、下标越界、改法完全重复返回 400；改法数不在 1～8 返回 422。
 
 ## 可直接试的样例
 
 服务启动后：
 
 ```bash
-./examples/run_samples.sh            # 依次提交 examples/ 下 4 个样例
+./examples/run_samples.sh            # 依次提交 examples/ 下样例（05 自动走 /precheck/batch）
 # 或单独提交：
 curl -sX POST localhost:8000/precheck -H 'Content-Type: application/json' \
   --data @examples/04_cross_group_deadlock.json | python3 -m json.tool
+curl -sX POST localhost:8000/precheck/batch -H 'Content-Type: application/json' \
+  --data @examples/05_batch_numel_variants.json | python3 -m json.tool
 ```
 
 ## API
@@ -82,18 +113,20 @@ curl -sX POST localhost:8000/precheck -H 'Content-Type: application/json' \
 ```bash
 pip install -r requirements-dev.txt
 uvicorn app.main:app --reload        # 本地起服务
-pytest tests/ -q                     # 17 个用例
+pytest tests/ -q                     # 31 个用例（17 单份 + 14 批量）
+python3 scripts/selfcheck_equivalence.py   # 400 组随机清单的批量/单份等价性自检
 ```
 
 ## 目录结构
 
 ```
 app/
-  main.py      # FastAPI 入口与业务校验
-  checker.py   # 模拟执行 + 卡住分类 + 等待环检测
+  main.py      # FastAPI 入口、业务校验、/precheck 与 /precheck/batch
+  checker.py   # 模拟执行 + 卡住分类 + 等待环检测 + 连通分量增量重算
   models.py    # 请求/响应模型与 /docs 样例
-examples/      # 4 个可直接提交的样例 + run_samples.sh
+examples/      # 5 个可直接提交的样例（05 为批量）+ run_samples.sh
 tests/         # pytest 用例
+scripts/       # 随机化等价性自检脚本
 Dockerfile / docker-compose.yml
 ```
 
@@ -104,4 +137,5 @@ Dockerfile / docker-compose.yml
 - 假设每个 rank 的调用严格串行（单流）；未建模多 stream 并发或非阻塞调用。
 - 参数一致性按 `dtype`/`numel`/`src` 精确匹配，不校验真实张量与设备。
 - 每个等待强连通分量只输出一条代表环，不枚举所有基本环。
-- 无鉴权/限流，仅供内网开跑前预检使用。
+- 批量改法目前只支持改 `numel`（改 op/dtype/src、增删调用不在批量范围内，可逐份
+  提交 `/precheck`）；无鉴权/限流，仅供内网开跑前预检使用。
